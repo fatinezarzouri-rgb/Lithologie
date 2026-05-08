@@ -1,427 +1,301 @@
 import re
 from io import BytesIO
-from pathlib import Path
 
 import fitz
-import numpy as np
 import pandas as pd
 import pytesseract
 import streamlit as st
 from PIL import Image
 
-st.set_page_config(page_title="Extraction Labotest", layout="wide")
+
+st.set_page_config(page_title="PDF OCR vers Excel", layout="wide")
+st.title("Extraction OCR PDF vers Excel")
 
 
-# -------------------------------------------------
-# OUTILS TEXTE
-# -------------------------------------------------
-def clean_text(s: str) -> str:
-    rep = {
-        "é": "e", "è": "e", "ê": "e", "ë": "e",
-        "à": "a", "â": "a",
-        "î": "i", "ï": "i",
-        "ô": "o",
-        "ù": "u", "û": "u",
-        "ç": "c",
-    }
-    s = s.lower()
-    for a, b in rep.items():
-        s = s.replace(a, b)
-    s = re.sub(r"[^a-z0-9_\-\s/]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+def clean_number(value):
+    if not value:
+        return None
 
+    value = str(value).replace(" ", "").replace(",", ".")
 
-def normalize_spaces(s: str) -> str:
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def normalize_label(label: str) -> str:
-    t = clean_text(label)
-
-    if "terre" in t and "veget" in t:
-        return "Terre végétale"
-    if "tuf" in t and "calc" in t:
-        return "Tuf calcaire"
-    if "roche" in t and "schist" in t:
-        return "Roche schisteuse dure"
-    if "roche" in t and "granit" in t:
-        return "Roche granitique grise"
-    if "roche" in t and "conglom" in t:
-        return "Roche conglomératique"
-    if "calcaire" in t and "mass" in t:
-        return "Calcaire massif"
-    if "calcaire" in t and "dur" in t:
-        return "Calcaire dure"
-    if "remblai" in t:
-        return "Remblai"
-    if "alluv" in t:
-        return "Alluvions"
-    if "argile" in t and "matrice" in t:
-        return "Argile à matrice rocheuse"
-    if "sable" in t and "matrice" in t:
-        return "Sable à matrice rocheuse"
-    if "argile" in t and "sable" in t:
-        return "Sable argileux" if t.startswith("sable") else "Argile sableuse"
-    if "argile" in t and "grave" in t:
-        return "Argile graveleux"
-    if "sable" in t and "grave" in t:
-        return "Sable graveleux"
-    if t == "argile":
-        return "Argile"
-    if t == "sable":
-        return "Sable"
-
-    return normalize_spaces(label)
-
-
-def merge_split_lines(lines):
-    merged = []
-    i = 0
-
-    while i < len(lines):
-        cur = normalize_spaces(lines[i])
-        nxt = normalize_spaces(lines[i + 1]) if i + 1 < len(lines) else ""
-
-        cur_n = clean_text(cur)
-        nxt_n = clean_text(nxt)
-        combo = cur
-
-        if cur_n == "roche" and any(k in nxt_n for k in ["conglom", "schist", "granit"]):
-            combo = f"{cur} {nxt}"
-            i += 1
-        elif cur_n in ["argile", "argile a", "argile a matrice"] and ("matrice" in nxt_n or "roche" in nxt_n):
-            combo = f"{cur} {nxt}"
-            i += 1
-        elif cur_n in ["sable", "sable a", "sable a matrice"] and ("matrice" in nxt_n or "roche" in nxt_n):
-            combo = f"{cur} {nxt}"
-            i += 1
-        elif cur_n == "argile" and "grave" in nxt_n:
-            combo = f"{cur} {nxt}"
-            i += 1
-        elif cur_n == "sable" and ("grave" in nxt_n or "argileux" in nxt_n):
-            combo = f"{cur} {nxt}"
-            i += 1
-
-        merged.append(combo)
-        i += 1
-
-    return merged
-
-
-def parse_labels(lines):
-    lines = merge_split_lines(lines)
-    out = []
-    for line in lines:
-        lab = normalize_label(line)
-        if lab and (not out or out[-1] != lab):
-            out.append(lab)
-    return out
-
-
-# -------------------------------------------------
-# IMAGE
-# -------------------------------------------------
-def render_page_to_array(doc, page_index: int, zoom: float = 2.0):
-    page = doc[page_index]
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    return arr
-
-
-# -------------------------------------------------
-# NOM EXACT DU SONDAGE - LABOTEST SEULEMENT
-# -------------------------------------------------
-def extract_labotest_name_from_header(arr: np.ndarray):
-    h, w = arr.shape[:2]
-
-    # zone de la case jaune
-    x1 = int(w * 0.33)
-    x2 = int(w * 0.56)
-    y1 = int(h * 0.08)
-    y2 = int(h * 0.16)
-
-    crop = arr[y1:y2, x1:x2]
-    crop_img = Image.fromarray(crop).resize((crop.shape[1] * 4, crop.shape[0] * 4))
-
-    txt = pytesseract.image_to_string(crop_img, config="--psm 7")
-    txt = txt.replace("\n", " ").strip()
-
-    # exemple: Sondage : SP_Rem_001
-    m = re.search(r"Sondage\s*:\s*([A-Za-z0-9_\-\/]+)", txt, flags=re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-
-    # secours: si l'OCR lit juste le nom
-    m = re.search(r"(SP[_\-]?[A-Za-z0-9_\-]+)", txt, flags=re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-
-    return None
-
-
-# -------------------------------------------------
-# LABOTEST : LITHOLOGIE
-# -------------------------------------------------
-def labotest_lithology_zone(arr: np.ndarray):
-    return arr[430:1450, 240:470]
-
-
-def extract_labels_labotest(arr: np.ndarray):
-    zone = labotest_lithology_zone(arr)
-    text_crop = Image.fromarray(zone[:, 35:190])
-    txt = pytesseract.image_to_string(text_crop, config="--psm 6")
-    raw_lines = [ln.strip() for ln in txt.splitlines() if re.search(r"[A-Za-zÀ-ÿ]", ln)]
-    labels = parse_labels(raw_lines)
-    return labels, txt
-
-
-def extract_depths_labotest(arr: np.ndarray, labels: list[str]):
-    zone = labotest_lithology_zone(arr)
-
-    r = zone[:, :, 0].astype(int)
-    g = zone[:, :, 1].astype(int)
-    b = zone[:, :, 2].astype(int)
-
-    metric = ((r - g) + (r - b)) / 2
-    row_signal = metric.mean(axis=1)
-
-    idx = [i for i, v in enumerate(row_signal) if v > 3.2]
-    groups = []
-    for j in idx:
-        if not groups or j - groups[-1][-1] > 3:
-            groups.append([j])
-        else:
-            groups[-1].append(j)
-
-    centers = [round(sum(gp) / len(gp)) for gp in groups]
-
-    bounds = []
-    for c in centers:
-        if c > 900:
-            continue
-        d = round(((c - 28.5) / 61) * 2) / 2
-        if 0.2 <= d <= 14.8:
-            if not bounds or abs(d - bounds[-1]) > 0.3:
-                bounds.append(d)
-
-    if labels and labels[0] == "Terre végétale":
-        if not bounds or bounds[0] > 1.0:
-            small = [c for c in centers if c < 120]
-            if small:
-                c = min(small)
-                d = 0.5 if c < 45 else round(((c - 28.5) / 61) * 2) / 2
-                if d < 1.0:
-                    bounds = [d] + bounds
-        elif bounds[0] < 1.0:
-            bounds[0] = 0.5
-
-    bounds = sorted(set(round(float(b) * 2) / 2 for b in bounds if 0 < b < 15))
-    bounds = bounds[:max(len(labels) - 1, 0)]
-
-    starts = [0] + bounds
-    ends = bounds + [15]
-
-    if len(starts) > len(labels):
-        starts = starts[:len(labels)]
-        ends = ends[:len(labels)]
-
-    while len(starts) < len(labels):
-        starts.append("")
-        ends.append("")
-
-    return starts, ends
-
-
-# -------------------------------------------------
-# POST-TRAITEMENT
-# -------------------------------------------------
-def fix_final_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    rows = []
-    data = df.to_dict("records")
-    i = 0
-
-    while i < len(data):
-        row = data[i]
-        lith = str(row["Lithologie"]).strip()
-        lith_n = clean_text(lith)
-
-        if i + 1 < len(data):
-            nxt = data[i + 1]
-            same_sondage = row["Sondage"] == nxt["Sondage"]
-            nxt_lith = str(nxt["Lithologie"]).strip()
-            nxt_lith_n = clean_text(nxt_lith)
-
-            if same_sondage:
-                if lith_n == "roche" and "conglom" in nxt_lith_n:
-                    row["Lithologie"] = "Roche conglomératique"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if lith_n == "roche" and "schist" in nxt_lith_n:
-                    row["Lithologie"] = "Roche schisteuse dure"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if lith_n == "roche" and "granit" in nxt_lith_n:
-                    row["Lithologie"] = "Roche granitique grise"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if "argile" in lith_n and ("matrice" in nxt_lith_n or "roche" in nxt_lith_n):
-                    row["Lithologie"] = "Argile à matrice rocheuse"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if "sable" in lith_n and ("matrice" in nxt_lith_n or "roche" in nxt_lith_n):
-                    row["Lithologie"] = "Sable à matrice rocheuse"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if lith_n == "argile" and "grave" in nxt_lith_n:
-                    row["Lithologie"] = "Argile graveleux"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if lith_n == "sable" and "grave" in nxt_lith_n:
-                    row["Lithologie"] = "Sable graveleux"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-                if lith_n == "sable" and "argileux" in nxt_lith_n:
-                    row["Lithologie"] = "Sable argileux"
-                    row["Profondeur_fin (m)"] = nxt["Profondeur_fin (m)"]
-                    rows.append(row)
-                    i += 2
-                    continue
-
-        if lith_n in ["graveleux", "graveleuse", "matrice roche", "matrice rocheuse", "conglomeratic", "conglomeratique"]:
-            i += 1
-            continue
-
-        rows.append(row)
-        i += 1
-
-    out = pd.DataFrame(rows)
-    out = out[out["Lithologie"].astype(str).str.strip() != ""]
-    out = out.reset_index(drop=True)
-    return out
-
-
-def normalize_depth_value(v):
-    if v == "" or v is None:
-        return ""
     try:
-        x = float(v)
-        if abs(x - round(x)) < 1e-9:
-            return int(round(x))
-        return round(x, 2)
+        return float(value)
+    except ValueError:
+        return None
+
+
+def extract_data(text, file_name=""):
+    text = text.replace("\n", " ")
+    text = re.sub(r"\s+", " ", text)
+
+    nom = None
+
+    # LPEE : T2-SP-EXE-1 / T2-SCP-EXE-7 / T2-SC-EXE-20+PZ
+    match_lpee = re.search(
+        r"(T2[\s\-_]*(?:SP|SCP|SC)[\s\-_]*EXE[\s\-_]*\d+(?:\+PZ)?)",
+        text,
+        re.I
+    )
+
+    if match_lpee:
+        nom = match_lpee.group(1)
+
+    # Secours LPEE depuis nom fichier
+    if not nom and file_name:
+        match_file = re.search(
+            r"(T2[\s\-_]*(?:SP|SCP|SC)[\s\-_]*EXE[\s\-_]*\d+(?:\+PZ)?)",
+            file_name,
+            re.I
+        )
+
+        if match_file:
+            nom = match_file.group(1)
+
+    # Labotest : ne pas changer la logique
+    if not nom:
+        match_labotest = re.search(
+            r"Sondage\s*[:\-]?\s*(.+?)(?=\s+Machine|\s+X\s*[:\-]|\s+Y\s*[:\-]|$)",
+            text,
+            re.I
+        )
+
+        if match_labotest:
+            nom = match_labotest.group(1)
+            nom = nom.strip()
+            nom = nom.replace(" ", "")
+            nom = nom.replace("-", "_")
+
+    if nom:
+        nom = nom.strip()
+
+        if "T2" in nom.upper():
+            nom = re.sub(r"[\s_]+", "-", nom)
+            nom = nom.upper()
+
+    x_match = re.search(
+        r"\bX\s*[:\-]?\s*([0-9]{6}(?:[,.]\d{1,2})?)",
+        text,
+        re.I
+    )
+
+    if not x_match:
+        x_match = re.search(
+            r"\bX\s*[:\-]?\s*([\d\s]+[,.]\d{2})",
+            text,
+            re.I
+        )
+
+    y_match = re.search(
+        r"\bY\s*[:\-]?\s*([0-9]{6}(?:[,.]\d{1,2})?)",
+        text,
+        re.I
+    )
+
+    if not y_match:
+        y_match = re.search(
+            r"\bY\s*[:\-]?\s*([\d\s]+[,.]\d{2})",
+            text,
+            re.I
+        )
+
+    return {
+        "Nom sondage": nom,
+        "X": clean_number(x_match.group(1)) if x_match else None,
+        "Y": clean_number(y_match.group(1)) if y_match else None,
+    }
+
+
+def ocr_page(page, dpi=220, psm=6):
+    pix = page.get_pixmap(dpi=dpi)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+    return pytesseract.image_to_string(
+        img,
+        lang="eng",
+        config=f"--psm {psm}"
+    )
+
+
+def redetect_page(page, file_name=""):
+    attempts = [
+        {"dpi": 260, "psm": 6},
+        {"dpi": 300, "psm": 6},
+        {"dpi": 300, "psm": 4},
+        {"dpi": 350, "psm": 6},
+    ]
+
+    best_row = None
+    best_score = -1
+
+    for attempt in attempts:
+        text = ocr_page(page, dpi=attempt["dpi"], psm=attempt["psm"])
+        row = extract_data(text, file_name)
+
+        score = 0
+        if row["Nom sondage"]:
+            score += 1
+        if row["X"]:
+            score += 1
+        if row["Y"]:
+            score += 1
+
+        if score > best_score:
+            best_score = score
+            best_row = row
+
+    return best_row
+
+
+def is_valid_number(value):
+    if pd.isna(value):
+        return False
+
+    try:
+        int_part = int(float(value))
+        return 100000 <= int_part <= 999999
     except Exception:
-        return v
+        return False
 
 
-# -------------------------------------------------
-# EXTRACTION GLOBALE LABOTEST
-# -------------------------------------------------
-def extract_dataframe(pdf_bytes: bytes) -> pd.DataFrame:
-    tmp_pdf = Path("tmp_upload.pdf")
-    tmp_pdf.write_bytes(pdf_bytes)
+def detect_errors(df):
+    df["Erreur"] = ""
 
-    doc = fitz.open(str(tmp_pdf))
-    rows = []
+    for idx, row in df.iterrows():
 
-    for i in range(len(doc)):
-        arr = render_page_to_array(doc, i, zoom=2)
+        if pd.isna(row["Nom sondage"]) or row["Nom sondage"] == "":
+            df.at[idx, "Erreur"] += "Nom manquant; "
 
-        sondage = extract_labotest_name_from_header(arr)
-        if not sondage:
-            sondage = f"Sondage_{i + 1:03d}"
+        if pd.isna(row["X"]):
+            df.at[idx, "Erreur"] += "X manquant; "
+        elif not is_valid_number(row["X"]):
+            df.at[idx, "Erreur"] += "X doit avoir 6 chiffres; "
 
-        labels, _ = extract_labels_labotest(arr)
-        if not labels:
-            continue
+        if pd.isna(row["Y"]):
+            df.at[idx, "Erreur"] += "Y manquant; "
+        elif not is_valid_number(row["Y"]):
+            df.at[idx, "Erreur"] += "Y doit avoir 6 chiffres; "
 
-        starts, ends = extract_depths_labotest(arr, labels)
-
-        for lith, z1, z2 in zip(labels, starts, ends):
-            rows.append({
-                "Sondage": sondage,
-                "Lithologie": lith,
-                "Profondeur_debut (m)": normalize_depth_value(z1),
-                "Profondeur_fin (m)": normalize_depth_value(z2),
-            })
-
-    df = pd.DataFrame(rows)
-
-    if df.empty:
-        return df
-
-    df = fix_final_dataframe(df)
     return df
 
 
-def to_excel_bytes(df: pd.DataFrame) -> bytes:
+def get_error_rows(df):
+    return df[df["Erreur"] != ""]
+
+
+def create_excel(df):
     output = BytesIO()
+
+    df = df.drop(columns=["Erreur"], errors="ignore")
+
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Lithologie")
-        resume = df.groupby("Sondage", as_index=False).agg(
-            Nb_couches=("Lithologie", "size")
-        )
-        resume.to_excel(writer, index=False, sheet_name="Resume")
+        df.to_excel(writer, index=False, sheet_name="Sondages")
+
     output.seek(0)
-    return output.getvalue()
+    return output
 
 
-# -------------------------------------------------
-# STREAMLIT
-# -------------------------------------------------
-st.title("Extraction lithologie Labotest")
-st.write("Importer uniquement un PDF Labotest. Le nom du sondage est lu dans la case 'Sondage :'.")
+uploaded_pdf = st.file_uploader("Importer le PDF", type=["pdf"])
 
-pdf_file = st.file_uploader("PDF Labotest", type=["pdf"])
+if uploaded_pdf:
 
-if st.button("Lancer l'extraction", type="primary"):
-    if pdf_file is None:
-        st.error("Charge d'abord le PDF.")
-    else:
+    pdf_bytes = uploaded_pdf.getvalue()
+    file_name = uploaded_pdf.name
+
+    if "df_result" not in st.session_state:
+        st.session_state.df_result = None
+
+    if st.button("Extraire le PDF"):
         try:
-            with st.spinner("Extraction en cours..."):
-                df = extract_dataframe(pdf_file.read())
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            results = []
 
-            if df.empty:
-                st.warning("Aucune donnée détectée.")
+            st.info(f"PDF chargé : {len(doc)} pages")
+            progress = st.progress(0)
+
+            for i, page in enumerate(doc):
+                page_number = i + 1
+
+                text = ocr_page(page)
+                row = extract_data(text, file_name)
+                row["Page"] = page_number
+
+                if row["Nom sondage"] or row["X"] or row["Y"]:
+                    results.append(row)
+
+                progress.progress(page_number / len(doc))
+
+            if results:
+                df = pd.DataFrame(results)
+                df = detect_errors(df)
+                st.session_state.df_result = df
             else:
-                show_cols = [
-                    "Sondage",
-                    "Lithologie",
-                    "Profondeur_debut (m)",
-                    "Profondeur_fin (m)",
-                ]
-                st.success(f"Extraction terminée : {len(df)} lignes")
-                st.dataframe(df[show_cols], use_container_width=True)
-
-                excel_bytes = to_excel_bytes(df[show_cols])
-
-                st.download_button(
-                    "Télécharger l'Excel",
-                    data=excel_bytes,
-                    file_name="lithologie_labotest.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
+                st.warning("Aucune donnée trouvée.")
 
         except Exception as e:
-            st.exception(e)
+            st.error("Erreur pendant le traitement")
+            st.code(str(e))
+
+    if st.session_state.df_result is not None:
+
+        df = st.session_state.df_result.copy()
+        error_rows = get_error_rows(df)
+
+        st.success(f"{len(df)} lignes trouvées")
+
+        if len(error_rows) > 0:
+            st.warning(f"{len(error_rows)} ligne(s) problématique(s) détectée(s).")
+            st.dataframe(error_rows, width="stretch")
+
+            if st.button("Corriger / redétecter seulement les lignes problématiques"):
+                try:
+                    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                    progress_fix = st.progress(0)
+
+                    error_indexes = list(error_rows.index)
+
+                    for count, idx in enumerate(error_indexes, start=1):
+                        page_number = int(df.at[idx, "Page"])
+                        page = doc[page_number - 1]
+
+                        new_row = redetect_page(page, file_name)
+
+                        if new_row and new_row["Nom sondage"]:
+                            df.at[idx, "Nom sondage"] = new_row["Nom sondage"]
+
+                        if new_row and new_row["X"]:
+                            df.at[idx, "X"] = new_row["X"]
+
+                        if new_row and new_row["Y"]:
+                            df.at[idx, "Y"] = new_row["Y"]
+
+                        progress_fix.progress(count / len(error_indexes))
+
+                    df = detect_errors(df)
+                    st.session_state.df_result = df
+
+                    st.success("Redétection terminée.")
+
+                except Exception as e:
+                    st.error("Erreur pendant la redétection")
+                    st.code(str(e))
+
+        edited_df = st.data_editor(
+            st.session_state.df_result,
+            width="stretch",
+            num_rows="dynamic"
+        )
+
+        edited_df = detect_errors(edited_df)
+        errors_remaining = get_error_rows(edited_df)
+
+        if len(errors_remaining) == 0:
+            excel_file = create_excel(edited_df)
+
+            st.download_button(
+                label="Télécharger Excel validé",
+                data=excel_file,
+                file_name="sondages_valides.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+        else:
+            st.error(f"{len(errors_remaining)} ligne(s) à corriger avant téléchargement.")
